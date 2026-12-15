@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Trail Log</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+:root{--bg:#f2f5f1;--card:#fff;--ink:#14282a;--mute:#5d7274;--line:#d9e2dd;--teal:#0f5c5e;--route:#e4572e;--ok:#1f8a4c;--stop:#b3261e}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1a1b;--card:#14292b;--ink:#e8f1ee;--mute:#92aaa8;--line:#254043;--teal:#5fc4c0;--route:#ff7a50;--ok:#4cc783;--stop:#ff8a80}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:560px;margin:0 auto;padding:16px}h1{font-size:26px;margin:8px 0 2px}h2{font-size:18px;margin:24px 0 8px}
+.sub,.msg{color:var(--mute);font-size:14px}.msg.err{color:var(--stop)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
+#map{height:340px;border-radius:12px;margin-bottom:10px;z-index:0}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0}.stats b{display:block;font-size:24px}.stats span{color:var(--mute);font-size:13px}
+button{font:500 16px system-ui;border:0;border-radius:12px;padding:14px;width:100%;cursor:pointer;color:#fff;background:var(--teal)}
+button.in{background:var(--ok)}button.out{background:var(--stop)}button.ghost{background:none;border:1px solid var(--line);color:var(--mute);width:auto;padding:6px 10px;font-size:13px}
+input{width:100%;padding:12px;margin:0 0 10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink);font:inherit}
+.bar{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.dayhead{display:flex;justify-content:space-between;margin:16px 0 6px;font-weight:600}.dayhead span{color:var(--mute);font-weight:400;font-size:14px}
+.trip{display:flex;justify-content:space-between;text-align:left;background:var(--card);color:var(--ink);border:1px solid var(--line);margin-bottom:6px;padding:12px}
+.trip small{display:block;color:var(--mute)}.hide{display:none}a{color:var(--teal)}
+.arrow{width:40px;height:40px;transition:transform .5s ease-out}
+.poi{white-space:nowrap;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:99px;padding:2px 8px;font:12px system-ui;box-shadow:0 1px 4px rgba(0,0,0,.25);transform:translate(-8px,-10px);display:inline-block}
+#where b{font-size:18px}#wlist div{font-size:14px;padding:3px 0;border-top:1px solid var(--line)}#wlist div:first-child{margin-top:8px}
+</style>
+</head>
+<body>
+<main>
+<section id="auth" class="card hide">
+  <h1>Trail Log</h1><p class="sub">Sign in to track and save your trips.</p>
+  <input id="name" placeholder="Your name (new accounts only)" autocomplete="name">
+  <input id="email" type="email" placeholder="Email" autocomplete="email">
+  <input id="pw" type="password" placeholder="Password (6+ characters)" autocomplete="current-password">
+  <button id="login">Sign in</button><p></p><button id="reg" class="ghost" style="width:100%">Create account</button>
+  <p class="msg" id="amsg"></p>
+</section>
+
+<section id="app" class="hide">
+  <div class="bar"><div><h1>Trail Log</h1><span class="sub" id="who"></span></div><button class="ghost" id="logout">Sign out</button></div>
+  <p class="msg" id="perm"></p>
+  <div class="bar" style="margin-bottom:8px"><button class="ghost" id="locate">📍 Show my location</button><button class="ghost" id="follow">Follow me</button></div>
+  <div id="map"></div>
+  <div class="card" id="where"><b id="wtitle">Press “Show my location” to start</b><div class="msg" id="warea"></div><div id="wlist"></div></div>
+  <div class="stats card">
+    <div><b id="dist">0.00</b><span>km covered</span></div>
+    <div><b id="time">00:00:00</b><span>time</span></div>
+    <div><b id="acc">–</b><span>GPS accuracy</span></div>
+  </div>
+  <button id="go" class="in">Check in</button>
+  <p class="msg" id="msg"></p>
+  <h2>Daily history</h2><div id="hist"></div>
+</section>
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+let tok = localStorage.getItem("tl_token"), trip = null, watchId = null, timer = null, flusher = null;
+let queue = [], map, live, layer, poiLayer, dist = 0, lastPt = null, follow = true;
+const me = { marker: null, circle: null, pt: null, h: 0, raf: 0 };
+const near = { pt: null, t: 0, busy: false };
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+async function api(path, method = "GET", body) {
+  const r = await fetch("/api" + path, { method, headers: { "Content-Type": "application/json", ...(tok ? { Authorization: "Bearer " + tok } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  const d = await r.json().catch(() => ({}));
+  if (r.status === 401 && tok) signOut();
+  if (!r.ok) throw new Error(d.error || "Something went wrong.");
+  return d;
+}
+const km = m => (m / 1000).toFixed(2);
+const fmt = ms => { let s = Math.max(0, Math.floor(ms / 1000)); return [s / 3600 | 0, s % 3600 / 60 | 0, s % 60].map(n => String(n).padStart(2, "0")).join(":"); };
+const clock = t => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const hav = (a, b) => { const r = Math.PI / 180, x = Math.sin((b[0] - a[0]) * r / 2) ** 2 + Math.cos(a[0] * r) * Math.cos(b[0] * r) * Math.sin((b[1] - a[1]) * r / 2) ** 2; return 12742000 * Math.asin(Math.sqrt(x)); };
+const bearing = (a, b) => { const r = Math.PI / 180, y = Math.sin((b[1] - a[1]) * r) * Math.cos(b[0] * r), x = Math.cos(a[0] * r) * Math.sin(b[0] * r) - Math.sin(a[0] * r) * Math.cos(b[0] * r) * Math.cos((b[1] - a[1]) * r); return (Math.atan2(y, x) / r + 360) % 360; };
+
+/* ---- auth ---- */
+async function authenticate(path) {
+  $("amsg").className = "msg";
+  try {
+    const d = await api(path, "POST", { name: $("name").value, email: $("email").value, password: $("pw").value });
+    tok = d.token; localStorage.setItem("tl_token", tok); localStorage.setItem("tl_name", d.name); start();
+  } catch (e) { $("amsg").className = "msg err"; $("amsg").textContent = e.message; }
+}
+$("login").onclick = () => authenticate("/login");
+$("reg").onclick = () => authenticate("/register");
+function signOut() { stopTracking(); stopWatch(); trip = null; tok = null; localStorage.removeItem("tl_token"); $("app").classList.add("hide"); $("auth").classList.remove("hide"); }
+$("logout").onclick = signOut;
+
+/* ---- map ---- */
+function initMap() {
+  if (map) return;
+  map = L.map("map").setView([17.385, 78.4867], 13);
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(map);
+  live = L.polyline([], { color: "#e4572e", weight: 5 }).addTo(map);
+  layer = L.layerGroup().addTo(map); poiLayer = L.layerGroup().addTo(map);
+  map.on("dragstart", () => { follow = false; $("follow").textContent = "Follow me"; });
+}
+function showRoute(pts) {
+  layer.clearLayers(); live.setLatLngs([]); follow = false;
+  if (!pts.length) return;
+  const ll = pts.map(p => [p.lat, p.lng]);
+  L.polyline(ll, { color: "#e4572e", weight: 5 }).addTo(layer);
+  L.circleMarker(ll[0], { radius: 8, color: "#fff", weight: 2, fillColor: "#1f8a4c", fillOpacity: 1 }).bindTooltip("Check-in").addTo(layer);
+  if (ll.length > 1) L.circleMarker(ll[ll.length - 1], { radius: 8, color: "#fff", weight: 2, fillColor: "#b3261e", fillOpacity: 1 }).bindTooltip("Check-out").addTo(layer);
+  map.fitBounds(ll, { padding: [30, 30], maxZoom: 18 });
+}
+$("follow").onclick = () => { follow = true; $("follow").textContent = "Following"; if (me.pt) map.setView(me.pt, Math.max(map.getZoom(), 17)); };
+
+/* ---- the arrow: where you stand, which way you move ---- */
+const arrowIcon = L.divIcon({ className: "", iconSize: [40, 40], iconAnchor: [20, 20], html:
+  '<div class="arrow"><svg viewBox="0 0 40 40" width="40" height="40"><circle cx="20" cy="20" r="18" fill="rgba(15,92,94,.18)"/><path d="M20 4 L31 32 L20 26 L9 32 Z" fill="#0f5c5e" stroke="#fff" stroke-width="2.5" stroke-linejoin="round"/></svg></div>' });
+function setHeading(h) {
+  const d = ((h - me.h + 540) % 360) - 180; me.h += d; // shortest turn
+  const el = me.marker && me.marker.getElement() && me.marker.getElement().querySelector(".arrow");
+  if (el) el.style.transform = `rotate(${me.h}deg)`;
+}
+function glide(to) { // smooth realtime movement between GPS fixes
+  const from = me.marker.getLatLng(), t0 = performance.now();
+  cancelAnimationFrame(me.raf);
+  const step = now => {
+    const k = Math.min(1, (now - t0) / 900), p = [from.lat + (to[0] - from.lat) * k, from.lng + (to[1] - from.lng) * k];
+    me.marker.setLatLng(p); me.circle.setLatLng(p);
+    if (follow) map.setView(p, map.getZoom(), { animate: false });
+    if (k < 1) me.raf = requestAnimationFrame(step);
+  };
+  me.raf = requestAnimationFrame(step);
+}
+function showMe(pt, acc) {
+  if (!me.marker) {
+    me.circle = L.circle(pt, { radius: acc, color: "#0f5c5e", weight: 1, fillOpacity: .08 }).addTo(map);
+    me.marker = L.marker(pt, { icon: arrowIcon, zIndexOffset: 1000 }).addTo(map);
+    map.setView(pt, 17); setHeading(me.h);
+  } else { me.circle.setRadius(acc); glide(pt); }
+  me.pt = pt;
+}
+
+/* ---- nearby places: "Beside Bawarchi", "Near a school" ---- */
+const ICONS = { restaurant: "🍴", cafe: "☕", "fast food": "🍔", "food court": "🍴", bar: "🍺", school: "🏫", college: "🎓", university: "🎓", kindergarten: "🏫", hospital: "🏥", clinic: "🏥", pharmacy: "💊", "place of worship": "🛕", bank: "🏦", atm: "🏧", fuel: "⛽", "bus station": "🚌", supermarket: "🛒", mall: "🛍️", park: "🌳", cinema: "🎬", hotel: "🏨" };
+const iconFor = k => ICONS[k] || (/shop|store|mart|bakery|clothes/.test(k) ? "🛒" : "📍");
+function maybeNearby(pt) {
+  const moved = near.pt ? hav(near.pt, pt) : 1e9, age = Date.now() - near.t;
+  if (near.busy || age < 8000 || (moved < 40 && age < 120000)) return;
+  near.busy = true; near.pt = pt; near.t = Date.now();
+  api(`/nearby?lat=${pt[0]}&lng=${pt[1]}`).then(renderNearby).catch(() => {}).finally(() => near.busy = false);
+}
+function renderNearby(d) {
+  poiLayer.clearLayers();
+  const ps = d.places || [], top = ps[0];
+  let title = "Location found";
+  if (top) title = top.dist <= 25 ? `You are at ${top.name}` : top.dist <= 60 ? `Beside ${top.name}` : top.dist <= 150 ? `Near ${top.name}` : `Closest place: ${top.name}`;
+  else if (d.area) title = "You are on " + d.area.split(",")[0];
+  $("wtitle").textContent = (top ? iconFor(top.kind) + " " : "📍 ") + title;
+  $("warea").textContent = d.area || "";
+  const box = $("wlist"); box.innerHTML = "";
+  ps.slice(0, 5).forEach(p => { const r = document.createElement("div"); r.textContent = `${iconFor(p.kind)} ${p.name} · ${p.kind} · ${p.dist} m`; box.appendChild(r); });
+  ps.slice(0, 12).forEach(p => L.marker([p.lat, p.lng], { icon: L.divIcon({ className: "", iconSize: [0, 0], html: `<span class="poi">${iconFor(p.kind)} ${esc(p.name)}</span>` }) }).addTo(poiLayer));
+}
+
+/* ---- permission + live watch (runs even before check-in) ---- */
+function askPermission() {
+  return new Promise((ok, no) => {
+    if (!navigator.geolocation) { $("perm").className = "msg err"; $("perm").textContent = "This device doesn’t support GPS."; return no(new Error("No GPS.")); }
+    navigator.geolocation.getCurrentPosition(p => { $("perm").textContent = ""; ok(p); },
+      e => { $("perm").className = "msg err"; $("perm").textContent = e.code === 1 ? "Location is blocked. Allow it in your browser’s site settings, then try again." : "Couldn’t get a GPS fix. Move to an open area and try again."; no(e); },
+      { enableHighAccuracy: true, timeout: 15000 });
+  });
+}
+function ensureWatch() {
+  if (watchId !== null) return;
+  watchId = navigator.geolocation.watchPosition(onPos, e => { $("msg").className = "msg err"; $("msg").textContent = e.code === 1 ? "Location permission denied." : "Waiting for GPS signal…"; }, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+}
+function stopWatch() { if (watchId !== null) navigator.geolocation.clearWatch(watchId); watchId = null; }
+$("locate").onclick = async () => { try { await askPermission(); follow = true; $("follow").textContent = "Following"; ensureWatch(); } catch (e) {} };
+
+function onPos(p) {
+  const c = p.coords, pt = [c.latitude, c.longitude];
+  $("acc").textContent = "±" + Math.round(c.accuracy) + " m";
+  let h = null;
+  if (typeof c.heading === "number" && !isNaN(c.heading) && c.speed > 0.5) h = c.heading;
+  else if (me.pt && hav(me.pt, pt) >= Math.max(4, c.accuracy / 2)) h = bearing(me.pt, pt);
+  showMe(pt, c.accuracy); if (h !== null) setHeading(h);
+  maybeNearby(pt);
+  if (!trip || c.accuracy > 50) return;
+  if (lastPt) { const d = hav(lastPt, pt); if (d < Math.max(3, c.accuracy / 2)) return; dist += d; }
+  lastPt = pt; live.addLatLng(pt);
+  queue.push({ lat: c.latitude, lng: c.longitude, acc: c.accuracy, ts: p.timestamp });
+  $("dist").textContent = km(dist);
+}
+
+/* ---- check-in / check-out ---- */
+async function flush() {
+  if (!trip || !queue.length) return;
+  const batch = queue.splice(0);
+  try { await api(`/trips/${trip.id}/points`, "POST", { points: batch }); } catch (e) { queue.unshift(...batch); }
+}
+function beginTracking() {
+  $("go").textContent = "Check out"; $("go").className = "out";
+  $("msg").className = "msg"; $("msg").textContent = "Tracking. Keep this page open while you travel.";
+  ensureWatch();
+  timer = setInterval(() => $("time").textContent = fmt(Date.now() - trip.start_ts), 1000);
+  flusher = setInterval(flush, 8000);
+}
+function stopTracking() { clearInterval(timer); clearInterval(flusher); }
+$("go").onclick = async () => {
+  $("msg").className = "msg";
+  try {
+    if (!trip) {
+      await askPermission();
+      trip = await api("/checkin", "POST", { tzOffset: new Date().getTimezoneOffset() });
+      trip = (await api("/active")) || trip;
+      dist = 0; lastPt = null; queue = []; layer.clearLayers(); live.setLatLngs([]);
+      follow = true; $("follow").textContent = "Following"; beginTracking();
+    } else {
+      stopTracking(); await flush();
+      const t = await api(`/trips/${trip.id}/checkout`, "POST");
+      $("dist").textContent = km(t.distance); $("time").textContent = fmt(t.end_ts - t.start_ts);
+      $("msg").textContent = `Checked out. Saved ${km(t.distance)} km in ${fmt(t.end_ts - t.start_ts)}.`;
+      const full = await api("/trips/" + t.id); showRoute(full.points);
+      trip = null; $("go").textContent = "Check in"; $("go").className = "in"; loadHistory();
+    }
+  } catch (e) { $("msg").className = "msg err"; $("msg").textContent = e.message; }
+};
+
+/* ---- history ---- */
+async function loadHistory() {
+  const rows = await api("/trips"), box = $("hist"); box.innerHTML = "";
+  if (!rows.length) { box.innerHTML = '<p class="msg">No trips yet. Check in to record your first one.</p>'; return; }
+  const days = {}; rows.forEach(r => (days[r.day] = days[r.day] || []).push(r));
+  Object.keys(days).sort().reverse().forEach(day => {
+    const list = days[day], tot = list.reduce((a, r) => a + r.distance, 0);
+    const h = document.createElement("div"); h.className = "dayhead"; h.innerHTML = "<div></div><span></span>";
+    h.firstChild.textContent = new Date(day + "T12:00:00").toLocaleDateString([], { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+    h.lastChild.textContent = km(tot) + " km total"; box.appendChild(h);
+    list.forEach(r => {
+      const b = document.createElement("button"); b.className = "trip";
+      b.innerHTML = "<div><b></b><small></small></div><div style='text-align:right'><b></b><small>Delete</small></div>";
+      b.querySelector("b").textContent = clock(r.start_ts) + " to " + clock(r.end_ts);
+      b.querySelector("small").textContent = fmt(r.end_ts - r.start_ts) + " · " + r.n + " points";
+      b.children[1].firstChild.textContent = km(r.distance) + " km";
+      b.onclick = async () => { const t = await api("/trips/" + r.id); showRoute(t.points); $("dist").textContent = km(t.distance); $("time").textContent = fmt(t.end_ts - t.start_ts); window.scrollTo({ top: 0, behavior: "smooth" }); };
+      b.children[1].lastChild.onclick = async ev => { ev.stopPropagation(); if (confirm("Delete this trip?")) { await api("/trips/" + r.id, "DELETE"); loadHistory(); } };
+      box.appendChild(b);
+    });
+  });
+}
+
+/* ---- start ---- */
+async function start() {
+  if (!tok) { $("auth").classList.remove("hide"); return; }
+  $("auth").classList.add("hide"); $("app").classList.remove("hide");
+  $("who").textContent = "Signed in as " + (localStorage.getItem("tl_name") || "you");
+  initMap(); setTimeout(() => map.invalidateSize(), 100);
+  try { // if location is already allowed, show the arrow straight away
+    const st = navigator.permissions && await navigator.permissions.query({ name: "geolocation" });
+    if (st && st.state === "granted") { $("follow").textContent = "Following"; ensureWatch(); }
+  } catch (e) {}
+  try {
+    const a = await api("/active");
+    if (a) { // resume an unfinished check-in after reload
+      trip = a; dist = 0; lastPt = null;
+      a.points.forEach(p => { const q = [p.lat, p.lng]; if (lastPt) dist += hav(lastPt, q); lastPt = q; live.addLatLng(q); });
+      $("dist").textContent = km(dist); beginTracking(); $("msg").textContent = "Resumed your active check-in.";
+    }
+    loadHistory();
+  } catch (e) {}
+}
+start();
+</script>
+</body>
+</html>
